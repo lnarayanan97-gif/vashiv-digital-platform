@@ -1,0 +1,172 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-navy-950: #071426;
+  --color-navy-900: #0D1B2A;
+  --color-navy-800: #13253A;
+  --color-navy-700: #1B314A;
+  --color-emerald-brand: #10B981;
+  --color-emerald-light: #34D399;
+  --color-ink-secondary: #A7B3C5;
+}
+
+@layer base {
+  html {
+    background-color: #071426;
+    color: #FFFFFF;
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #071426;
+    color: #FFFFFF;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button, a {
+    outline-color: #10B981;
+  }
+}
+
+/* Subtle architectural grid texture used sparingly in hero */
+.bg-arch-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 64px 64px;
+}
+
+/* Compositor-only soft entrance animation */
+@keyframes riseIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-rise {
+  animation: riseIn 500ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Multi-character colorful mascot playground animations (GPU-composited) */
+@keyframes toyLegRunF { 0%, 100% { transform: rotate(-30deg); } 50% { transform: rotate(30deg); } }
+@keyframes toyLegRunB { 0%, 100% { transform: rotate(30deg); } 50% { transform: rotate(-30deg); } }
+@keyframes toyLegWalkF { 0%, 100% { transform: rotate(-18deg); } 50% { transform: rotate(18deg); } }
+@keyframes toyLegWalkB { 0%, 100% { transform: rotate(18deg); } 50% { transform: rotate(-18deg); } }
+@keyframes toyArmRunF { 0%, 100% { transform: rotate(28deg); } 50% { transform: rotate(-28deg); } }
+@keyframes toyArmRunB { 0%, 100% { transform: rotate(-28deg); } 50% { transform: rotate(28deg); } }
+@keyframes toyArmWalkF { 0%, 100% { transform: rotate(16deg); } 50% { transform: rotate(-16deg); } }
+@keyframes toyArmWalkB { 0%, 100% { transform: rotate(-16deg); } 50% { transform: rotate(16deg); } }
+@keyframes toyArmWave {
+  0%, 100% { transform: rotate(-145deg); }
+  25% { transform: rotate(-118deg); }
+  50% { transform: rotate(-150deg); }
+  75% { transform: rotate(-122deg); }
+}
+@keyframes toyArmDanceR { 0%, 100% { transform: rotate(-130deg); } 50% { transform: rotate(-45deg); } }
+@keyframes toyArmDanceL { 0%, 100% { transform: rotate(45deg); } 50% { transform: rotate(130deg); } }
+@keyframes toyDance {
+  0%, 100% { transform: rotate(-6deg) translateY(0); }
+  25% { transform: rotate(0deg) translateY(-5px); }
+  50% { transform: rotate(6deg) translateY(0); }
+  75% { transform: rotate(0deg) translateY(-5px); }
+}
+@keyframes toyBump {
+  0% { transform: scale(1) rotate(0deg); }
+  30% { transform: scale(1.12, 0.88) rotate(-10deg); }
+  65% { transform: scale(0.96, 1.06) rotate(6deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+@keyframes toyHeadBob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2.5px); } }
+@keyframes toyBreathe { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
+
+@keyframes mascotSparkPop {
+  0% { opacity: 1; transform: translate(0, 0) scale(1); }
+  100% { opacity: 0; transform: translate(var(--spark-x, 12px), var(--spark-y, -16px)) scale(0.25); }
+}
+
+@keyframes playgroundStarFloat {
+  0%, 100% { transform: translateY(0) scale(1) rotate(0deg); opacity: 0.7; }
+  50% { transform: translateY(-6px) scale(1.18) rotate(22deg); opacity: 1; }
+}
+
+@keyframes playgroundOrbBounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-24px); }
+}
+
+@keyframes playgroundPlatformHover {
+  0%, 100% { transform: translateX(-50%) translateY(0); }
+  50% { transform: translateX(-50%) translateY(-4px); }
+}
+
+.toy-leg-run-f { animation: toyLegRunF 280ms ease-in-out infinite; }
+.toy-leg-run-b { animation: toyLegRunB 280ms ease-in-out infinite; }
+.toy-leg-walk-f { animation: toyLegWalkF 480ms ease-in-out infinite; }
+.toy-leg-walk-b { animation: toyLegWalkB 480ms ease-in-out infinite; }
+.toy-leg-jump-f { transform: rotate(-34deg); }
+.toy-leg-jump-b { transform: rotate(24deg); }
+.toy-leg-sit { transform: rotate(-68deg) translateY(-4px); }
+.toy-arm-run-f { animation: toyArmRunF 280ms ease-in-out infinite; }
+.toy-arm-run-b { animation: toyArmRunB 280ms ease-in-out infinite; }
+.toy-arm-walk-f { animation: toyArmWalkF 480ms ease-in-out infinite; }
+.toy-arm-walk-b { animation: toyArmWalkB 480ms ease-in-out infinite; }
+.toy-arm-up { transform: rotate(-122deg); }
+.toy-arm-wave { animation: toyArmWave 560ms ease-in-out infinite; }
+.toy-arm-dance-r { animation: toyArmDanceR 420ms ease-in-out infinite; }
+.toy-arm-dance-l { animation: toyArmDanceL 420ms ease-in-out infinite; }
+.toy-head-bob { animation: toyHeadBob 280ms ease-in-out infinite; }
+.toy-breathe { animation: toyBreathe 2200ms ease-in-out infinite; }
+.toy-dance { animation: toyDance 520ms ease-in-out infinite; }
+.toy-bump { animation: toyBump 460ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.toy-squash { transform: scaleX(1.14) scaleY(0.84); }
+.toy-stretch { transform: scaleX(0.92) scaleY(1.1); }
+.mascot-spark { animation: mascotSparkPop 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+.playground-star-float { animation: playgroundStarFloat 3.4s ease-in-out infinite; }
+.playground-orb-bounce { animation: playgroundOrbBounce 1.7s cubic-bezier(0.33, 0, 0.67, 1) infinite; }
+.playground-orb-bounce-delay { animation: playgroundOrbBounce 2.1s cubic-bezier(0.33, 0, 0.67, 1) 0.55s infinite; }
+.playground-platform-hover { animation: playgroundPlatformHover 4.2s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rise,
+  .toy-leg-run-f,
+  .toy-leg-run-b,
+  .toy-leg-walk-f,
+  .toy-leg-walk-b,
+  .toy-arm-run-f,
+  .toy-arm-run-b,
+  .toy-arm-walk-f,
+  .toy-arm-walk-b,
+  .toy-arm-wave,
+  .toy-arm-dance-r,
+  .toy-arm-dance-l,
+  .toy-head-bob,
+  .toy-breathe,
+  .toy-dance,
+  .toy-bump,
+  .mascot-spark,
+  .playground-star-float,
+  .playground-orb-bounce,
+  .playground-orb-bounce-delay,
+  .playground-platform-hover {
+    animation: none;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}

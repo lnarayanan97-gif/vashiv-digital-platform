@@ -1,0 +1,6 @@
+{
+  "name": "Vashiv Digital",
+  "description": "Technology. Apps. Innovation. The official technology brand, Android application marketplace, download centre, and software solutions platform of Vashiv Digital.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
