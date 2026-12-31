@@ -90,7 +90,7 @@ interface OverviewData {
 }
 
 export const AdminPage: React.FC = () => {
-  const { adminToken, setAdminToken, refreshApps } = useAppCatalog();
+  const { adminToken, setAdminToken, refreshApps, refreshPublicConfig } = useAppCatalog();
   const [authState, setAuthState] = useState<AdminAuthState | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
 
@@ -371,6 +371,7 @@ export const AdminPage: React.FC = () => {
       return;
     }
     if (data.settings) setSettings(data.settings);
+    await refreshPublicConfig();
     showNotice('ok', 'Website settings saved.');
   };
 

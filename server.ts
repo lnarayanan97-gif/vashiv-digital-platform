@@ -909,6 +909,14 @@ async function startServer(): Promise<void> {
       });
     }
 
+    if (storedApkFilename) {
+      const apkRec = store.storedApks.find((k) => k.filename === storedApkFilename);
+      if (apkRec) {
+        apkRec.appId = newApp.id;
+        apkRec.appName = newApp.name;
+      }
+    }
+
     store.apps.push(newApp);
     writeStore(store);
     res.status(201).json({ app: newApp });
@@ -1005,12 +1013,32 @@ async function startServer(): Promise<void> {
 
   app.delete('/api/admin/apps/:id', requireAdmin, (req, res) => {
     const store = readStore();
-    const nextApps = store.apps.filter((a) => a.id !== req.params.id);
-    if (nextApps.length === store.apps.length) {
+    const target = store.apps.find((a) => a.id === req.params.id);
+    if (!target) {
       res.status(404).json({ error: 'Application not found.' });
       return;
     }
-    store.apps = nextApps;
+    const filesToDelete = new Set<string>();
+    if (target.storedApkFilename) filesToDelete.add(target.storedApkFilename);
+    for (const r of target.releases) {
+      if (r.storedApkFilename) filesToDelete.add(r.storedApkFilename);
+    }
+    store.storedApks = store.storedApks.filter((k) => {
+      if (k.appId === target.id) {
+        filesToDelete.add(k.filename);
+        return false;
+      }
+      return true;
+    });
+    for (const fname of filesToDelete) {
+      if (isValidStoredApkFilename(fname)) {
+        const resolved = path.resolve(APKS_DIR, fname);
+        if (resolved.startsWith(APKS_DIR + path.sep) && fs.existsSync(resolved)) {
+          fs.unlinkSync(resolved);
+        }
+      }
+    }
+    store.apps = store.apps.filter((a) => a.id !== req.params.id);
     writeStore(store);
     res.json({ ok: true });
   });
@@ -1236,10 +1264,15 @@ async function startServer(): Promise<void> {
           next();
           return;
         }
-        const patched = result.code.replace(
-          /transport\.connect\(createHMRHandler\(handleMessage\)\);/g,
-          '/* HMR WebSocket disabled in proxied preview */'
-        );
+        const patched = result.code
+          .replace(
+            /transport\.connect\(createHMRHandler\(handleMessage\)\);/g,
+            '/* HMR WebSocket disabled in proxied preview */'
+          )
+          .replace(
+            /else throw new SendBeforeConnectError\("send was called before connect"\);/g,
+            'else return;'
+          );
         res.setHeader('Cache-Control', 'no-store');
         res.type('application/javascript').send(patched);
       } catch {

@@ -91,6 +91,13 @@ export function readStore(): StoreSchema {
     cachedStore = normalized;
     return normalized;
   } catch {
+    try {
+      if (fs.existsSync(STORE_PATH)) {
+        fs.copyFileSync(STORE_PATH, `${STORE_PATH}.corrupt-${Date.now()}.bak`);
+      }
+    } catch {
+      // Ignore backup write error
+    }
     const fallback = defaultStore();
     writeStore(fallback);
     return fallback;

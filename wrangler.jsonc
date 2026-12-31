@@ -1,0 +1,41 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vashiv-digital-platform",
+  "main": "worker/index.ts",
+  "compatibility_date": "2025-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/uploads/*",
+      "/sitemap.xml",
+      "/robots.txt"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "vashiv-digital-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "R2_APKS",
+      "bucket_name": "vashiv-digital-apks"
+    },
+    {
+      "binding": "R2_ASSETS",
+      "bucket_name": "vashiv-digital-assets"
+    }
+  ],
+  "vars": {
+    "APP_URL": "https://vashiv-digital-platform.workers.dev"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

@@ -7,6 +7,7 @@ interface AppCatalogContextValue {
   error: string | null;
   publicConfig: PublicConfig;
   refreshApps: () => Promise<void>;
+  refreshPublicConfig: () => Promise<void>;
   adminToken: string | null;
   setAdminToken: (token: string | null) => void;
 }
@@ -29,6 +30,7 @@ const AppCatalogContext = createContext<AppCatalogContextValue>({
   error: null,
   publicConfig: DEFAULT_CONFIG,
   refreshApps: async () => {},
+  refreshPublicConfig: async () => {},
   adminToken: null,
   setAdminToken: () => {},
 });
@@ -57,20 +59,22 @@ export const AppCatalogProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
   }, []);
 
+  const refreshPublicConfig = useCallback(async () => {
+    try {
+      const res = await fetch('/api/public-config');
+      if (res.ok) {
+        const data = (await res.json()) as PublicConfig;
+        setPublicConfig(data);
+      }
+    } catch {
+      // Silent fallback keeps optional contact channels hidden when unconfigured.
+    }
+  }, []);
+
   useEffect(() => {
     void refreshApps();
-    void (async () => {
-      try {
-        const res = await fetch('/api/public-config');
-        if (res.ok) {
-          const data = (await res.json()) as PublicConfig;
-          setPublicConfig(data);
-        }
-      } catch {
-        // Silent fallback keeps optional contact channels hidden when unconfigured.
-      }
-    })();
-  }, [refreshApps]);
+    void refreshPublicConfig();
+  }, [refreshApps, refreshPublicConfig]);
 
   return (
     <AppCatalogContext.Provider
@@ -80,6 +84,7 @@ export const AppCatalogProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         error,
         publicConfig,
         refreshApps,
+        refreshPublicConfig,
         adminToken,
         setAdminToken,
       }}
