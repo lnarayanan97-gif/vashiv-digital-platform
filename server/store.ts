@@ -1,6 +1,12 @@
 import fs from 'fs';
 import path from 'path';
-import type { AppRecord, EnquiryRecord, StoredApkRecord, WebsiteSettings } from '../src/types.ts';
+import type {
+  AabBackupRecord,
+  AppRecord,
+  EnquiryRecord,
+  StoredApkRecord,
+  WebsiteSettings,
+} from '../src/types.ts';
 import { INITIAL_APPS } from './seed.ts';
 
 export interface StoreSchema {
@@ -10,6 +16,7 @@ export interface StoreSchema {
   adminPasswordHash: string | null;
   settings: WebsiteSettings;
   storedApks: StoredApkRecord[];
+  storedAabs: AabBackupRecord[];
   apps: AppRecord[];
   enquiries: EnquiryRecord[];
 }
@@ -18,6 +25,8 @@ export const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 export const APKS_DIR = path.join(DATA_DIR, 'apks');
+export const AAB_VAULT_DIR = path.join(DATA_DIR, 'aab-vault');
+export const AAB_TMP_DIR = path.join(AAB_VAULT_DIR, '.tmp');
 
 export const DEFAULT_SETTINGS: WebsiteSettings = {
   siteTitle: 'Vashiv Digital',
@@ -42,16 +51,23 @@ function ensureDirs(): void {
   if (!fs.existsSync(APKS_DIR)) {
     fs.mkdirSync(APKS_DIR, { recursive: true });
   }
+  if (!fs.existsSync(AAB_VAULT_DIR)) {
+    fs.mkdirSync(AAB_VAULT_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(AAB_TMP_DIR)) {
+    fs.mkdirSync(AAB_TMP_DIR, { recursive: true });
+  }
 }
 
 function defaultStore(): StoreSchema {
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     updatedAt: new Date().toISOString(),
     adminEmail: null,
     adminPasswordHash: null,
     settings: { ...DEFAULT_SETTINGS },
     storedApks: [],
+    storedAabs: [],
     apps: structuredClone(INITIAL_APPS),
     enquiries: [],
   };
@@ -76,7 +92,7 @@ export function readStore(): StoreSchema {
       return fallback;
     }
     const normalized: StoreSchema = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
       adminEmail: typeof parsed.adminEmail === 'string' ? parsed.adminEmail : null,
       adminPasswordHash: typeof parsed.adminPasswordHash === 'string' ? parsed.adminPasswordHash : null,
@@ -85,6 +101,7 @@ export function readStore(): StoreSchema {
         ...(parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {}),
       },
       storedApks: Array.isArray(parsed.storedApks) ? parsed.storedApks : [],
+      storedAabs: Array.isArray(parsed.storedAabs) ? parsed.storedAabs : [],
       apps: parsed.apps,
       enquiries: Array.isArray(parsed.enquiries) ? parsed.enquiries : [],
     };

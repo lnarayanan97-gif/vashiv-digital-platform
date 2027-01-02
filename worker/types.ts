@@ -21,8 +21,12 @@ export interface Env {
 }
 
 export const TOKEN_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
-// Cloudflare Workers Free plan limits HTTP request bodies to 100 MB (Pro/Business higher).
+// Cloudflare Workers Free plan limits single HTTP request bodies to 100 MB (Pro/Business higher).
 export const MAX_APK_BYTES = 100 * 1024 * 1024;
+export const MAX_SINGLE_AAB_BYTES = 95 * 1024 * 1024;
+export const MAX_AAB_BYTES = 250 * 1024 * 1024;
+export const MAX_AAB_PART_BYTES = 50 * 1024 * 1024;
+export const AAB_VAULT_PREFIX = 'aab-vault/';
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 export const R2_MULTIPART_THRESHOLD_BYTES = 5 * 1024 * 1024;
 export const R2_PART_SIZE_BYTES = 5 * 1024 * 1024;

@@ -11,5 +11,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["worker/**/*.ts", "src/types.ts", "server/seed.ts"]
+  "include": ["worker/**/*.ts", "src/types.ts", "server/seed.ts", "server/aabValidation.ts"]
 }

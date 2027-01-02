@@ -1,5 +1,6 @@
 import { INITIAL_APPS } from '../server/seed.ts';
 import type {
+  AabBackupRecord,
   AppRecord,
   EnquiryRecord,
   EnquiryStatus,
@@ -95,6 +96,67 @@ interface EnquiryRow {
   created_at: string;
 }
 
+interface AabBackupRow {
+  id: string;
+  app_id: string | null;
+  app_name: string;
+  package_id: string;
+  version_name: string;
+  version_code: number;
+  original_filename: string;
+  r2_object_key: string;
+  byte_size: number;
+  formatted_size: string;
+  sha256: string;
+  signed_verified: number;
+  bundle_verified: number;
+  notes: string;
+  uploaded_by: string;
+  uploaded_at: string;
+}
+
+export interface AabUploadPart {
+  partNumber: number;
+  etag: string;
+  byteSize: number;
+}
+
+export interface AabUploadSession {
+  id: string;
+  r2UploadId: string;
+  r2ObjectKey: string;
+  originalFilename: string;
+  appId: string | null;
+  appName: string;
+  packageId: string;
+  versionName: string;
+  versionCode: number;
+  notes: string;
+  totalBytes: number;
+  parts: AabUploadPart[];
+  uploadedBy: string;
+  createdAt: string;
+  expiresAt: number;
+}
+
+interface AabUploadSessionRow {
+  id: string;
+  r2_upload_id: string;
+  r2_object_key: string;
+  original_filename: string;
+  app_id: string | null;
+  app_name: string;
+  package_id: string;
+  version_name: string;
+  version_code: number;
+  notes: string;
+  total_bytes: number;
+  parts_json: string;
+  uploaded_by: string;
+  created_at: string;
+  expires_at: number;
+}
+
 function parseJsonStringArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -183,6 +245,63 @@ function rowToEnquiry(r: EnquiryRow): EnquiryRecord {
   };
 }
 
+function rowToAabBackup(r: AabBackupRow): AabBackupRecord {
+  return {
+    id: r.id,
+    appId: r.app_id,
+    appName: r.app_name,
+    packageId: r.package_id,
+    versionName: r.version_name,
+    versionCode: r.version_code,
+    originalFilename: r.original_filename,
+    r2ObjectKey: r.r2_object_key,
+    byteSize: r.byte_size,
+    formattedSize: r.formatted_size,
+    sha256: r.sha256,
+    signedVerified: r.signed_verified === 1,
+    bundleVerified: r.bundle_verified === 1,
+    notes: r.notes || '',
+    uploadedBy: r.uploaded_by,
+    uploadedAt: r.uploaded_at,
+  };
+}
+
+function rowToAabUploadSession(r: AabUploadSessionRow): AabUploadSession {
+  let parts: AabUploadPart[] = [];
+  try {
+    const parsed = JSON.parse(r.parts_json) as unknown;
+    if (Array.isArray(parsed)) {
+      parts = parsed.filter(
+        (p): p is AabUploadPart =>
+          Boolean(p) &&
+          typeof p === 'object' &&
+          typeof (p as AabUploadPart).partNumber === 'number' &&
+          typeof (p as AabUploadPart).etag === 'string' &&
+          typeof (p as AabUploadPart).byteSize === 'number'
+      );
+    }
+  } catch {
+    parts = [];
+  }
+  return {
+    id: r.id,
+    r2UploadId: r.r2_upload_id,
+    r2ObjectKey: r.r2_object_key,
+    originalFilename: r.original_filename,
+    appId: r.app_id,
+    appName: r.app_name,
+    packageId: r.package_id,
+    versionName: r.version_name,
+    versionCode: r.version_code,
+    notes: r.notes || '',
+    totalBytes: r.total_bytes,
+    parts,
+    uploadedBy: r.uploaded_by,
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+  };
+}
+
 let schemaReady = false;
 
 /**
@@ -207,6 +326,11 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     `CREATE TABLE IF NOT EXISTS revoked_tokens (jti TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)`,
     `CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at)`,
     `CREATE TABLE IF NOT EXISTS rate_limits (bucket_key TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS aab_backups (id TEXT PRIMARY KEY, app_id TEXT, app_name TEXT NOT NULL, package_id TEXT NOT NULL, version_name TEXT NOT NULL, version_code INTEGER NOT NULL, original_filename TEXT NOT NULL, r2_object_key TEXT NOT NULL UNIQUE, byte_size INTEGER NOT NULL, formatted_size TEXT NOT NULL, sha256 TEXT NOT NULL, signed_verified INTEGER NOT NULL DEFAULT 1, bundle_verified INTEGER NOT NULL DEFAULT 1, notes TEXT NOT NULL DEFAULT '', uploaded_by TEXT NOT NULL, uploaded_at TEXT NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS idx_aab_backups_package_ver ON aab_backups(package_id, version_code DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_aab_backups_uploaded_at ON aab_backups(uploaded_at DESC)`,
+    `CREATE TABLE IF NOT EXISTS aab_upload_sessions (id TEXT PRIMARY KEY, r2_upload_id TEXT NOT NULL, r2_object_key TEXT NOT NULL UNIQUE, original_filename TEXT NOT NULL, app_id TEXT, app_name TEXT NOT NULL, package_id TEXT NOT NULL, version_name TEXT NOT NULL, version_code INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '', total_bytes INTEGER NOT NULL, parts_json TEXT NOT NULL DEFAULT '[]', uploaded_by TEXT NOT NULL, created_at TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS idx_aab_upload_sessions_expires ON aab_upload_sessions(expires_at)`,
   ];
 
   await db.batch(statements.map((sql) => db.prepare(sql)));
@@ -825,3 +949,128 @@ export async function updateEnquiryStatus(
   const row = await db.prepare(`SELECT * FROM enquiries WHERE id = ?`).bind(id).first<EnquiryRow>();
   return row ? rowToEnquiry(row) : null;
 }
+
+export async function listAabBackups(db: D1Database): Promise<AabBackupRecord[]> {
+  const res = await db
+    .prepare(`SELECT * FROM aab_backups ORDER BY uploaded_at DESC`)
+    .all<AabBackupRow>();
+  return (res.results || []).map(rowToAabBackup);
+}
+
+export async function getAabBackupById(
+  db: D1Database,
+  id: string
+): Promise<AabBackupRecord | null> {
+  const row = await db
+    .prepare(`SELECT * FROM aab_backups WHERE id = ?`)
+    .bind(id)
+    .first<AabBackupRow>();
+  return row ? rowToAabBackup(row) : null;
+}
+
+export async function insertAabBackup(
+  db: D1Database,
+  record: AabBackupRecord
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO aab_backups (
+        id, app_id, app_name, package_id, version_name, version_code,
+        original_filename, r2_object_key, byte_size, formatted_size, sha256,
+        signed_verified, bundle_verified, notes, uploaded_by, uploaded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      record.id,
+      record.appId,
+      record.appName,
+      record.packageId,
+      record.versionName,
+      record.versionCode,
+      record.originalFilename,
+      record.r2ObjectKey,
+      record.byteSize,
+      record.formattedSize,
+      record.sha256,
+      record.signedVerified ? 1 : 0,
+      record.bundleVerified ? 1 : 0,
+      record.notes,
+      record.uploadedBy,
+      record.uploadedAt
+    )
+    .run();
+}
+
+export async function deleteAabBackup(
+  db: D1Database,
+  id: string
+): Promise<{ deleted: boolean; r2ObjectKey: string | null }> {
+  const row = await db
+    .prepare(`SELECT r2_object_key FROM aab_backups WHERE id = ?`)
+    .bind(id)
+    .first<{ r2_object_key: string }>();
+  if (!row) return { deleted: false, r2ObjectKey: null };
+  await db.prepare(`DELETE FROM aab_backups WHERE id = ?`).bind(id).run();
+  return { deleted: true, r2ObjectKey: row.r2_object_key };
+}
+
+export async function createAabUploadSession(
+  db: D1Database,
+  session: AabUploadSession
+): Promise<void> {
+  await db.batch([
+    db.prepare(`DELETE FROM aab_upload_sessions WHERE expires_at < ?`).bind(Date.now()),
+    db
+      .prepare(
+        `INSERT INTO aab_upload_sessions (
+          id, r2_upload_id, r2_object_key, original_filename, app_id, app_name,
+          package_id, version_name, version_code, notes, total_bytes, parts_json,
+          uploaded_by, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        session.id,
+        session.r2UploadId,
+        session.r2ObjectKey,
+        session.originalFilename,
+        session.appId,
+        session.appName,
+        session.packageId,
+        session.versionName,
+        session.versionCode,
+        session.notes,
+        session.totalBytes,
+        JSON.stringify(session.parts),
+        session.uploadedBy,
+        session.createdAt,
+        session.expiresAt
+      ),
+  ]);
+}
+
+export async function getAabUploadSession(
+  db: D1Database,
+  id: string
+): Promise<AabUploadSession | null> {
+  const row = await db
+    .prepare(`SELECT * FROM aab_upload_sessions WHERE id = ?`)
+    .bind(id)
+    .first<AabUploadSessionRow>();
+  return row ? rowToAabUploadSession(row) : null;
+}
+
+export async function updateAabUploadSessionParts(
+  db: D1Database,
+  id: string,
+  parts: AabUploadPart[]
+): Promise<void> {
+  await db
+    .prepare(`UPDATE aab_upload_sessions SET parts_json = ? WHERE id = ?`)
+    .bind(JSON.stringify(parts), id)
+    .run();
+}
+
+export async function deleteAabUploadSession(db: D1Database, id: string): Promise<void> {
+  await db.prepare(`DELETE FROM aab_upload_sessions WHERE id = ?`).bind(id).run();
+}
+

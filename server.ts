@@ -4,6 +4,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
+  AAB_TMP_DIR,
+  AAB_VAULT_DIR,
   APKS_DIR,
   formatBytes,
   getAllApps,
@@ -18,7 +20,20 @@ import {
   UPLOADS_DIR,
   writeStore,
 } from './server/store.ts';
+import {
+  buildSafeAabDownloadFilename,
+  inspectAabTail,
+  isValidAabLocalFilename,
+  isValidAabObjectKey,
+  isValidAndroidPackageId,
+  isValidUuid,
+  isValidVersionName,
+  parseVersionCode,
+  sanitizeOriginalAabFilename,
+  validateAabInspection,
+} from './server/aabValidation.ts';
 import type {
+  AabBackupRecord,
   AppRecord,
   EnquiryRecord,
   EnquiryStatus,
@@ -31,6 +46,30 @@ import type {
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const MAX_APK_BYTES = 150 * 1024 * 1024; // 150 MB
+const MAX_AAB_BYTES = 250 * 1024 * 1024; // 250 MB
+const MAX_SINGLE_AAB_BYTES = 95 * 1024 * 1024; // Matches Worker single-request ceiling
+const MAX_AAB_PART_BYTES = 50 * 1024 * 1024;
+const AAB_PART_SIZE_BYTES = 5 * 1024 * 1024;
+const AAB_TAIL_WINDOW_MAX = 2 * 1024 * 1024;
+
+interface LocalAabUploadSession {
+  id: string;
+  filename: string;
+  r2ObjectKey: string;
+  originalFilename: string;
+  appId: string | null;
+  appName: string;
+  packageId: string;
+  versionName: string;
+  versionCode: number;
+  notes: string;
+  totalBytes: number;
+  parts: Map<number, { byteSize: number; path: string }>;
+  uploadedBy: string;
+  createdAt: string;
+  expiresAt: number;
+}
+const localAabSessions = new Map<string, LocalAabUploadSession>();
 
 // Ephemeral CSPRNG fallback when SESSION_SECRET is not provided in environment.
 const SESSION_SECRET =
@@ -144,6 +183,7 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
+  res.locals.adminEmail = check.email || 'admin';
   next();
 }
 
@@ -232,6 +272,108 @@ function decodeHeaderText(raw: string, maxLen: number): string {
     return decodeURIComponent(raw).trim().slice(0, maxLen);
   } catch {
     return raw.trim().slice(0, maxLen);
+  }
+}
+
+function appendTailBuffer(current: Buffer, chunk: Buffer, maxLen: number): Buffer {
+  if (chunk.length >= maxLen) {
+    return Buffer.from(chunk.subarray(chunk.length - maxLen));
+  }
+  const combined = Buffer.concat([current, chunk]);
+  if (combined.length <= maxLen) return Buffer.from(combined);
+  return Buffer.from(combined.subarray(combined.length - maxLen));
+}
+
+function verifyLocalAabFile(filePath: string): {
+  ok: true;
+  byteSize: number;
+  sha256: string;
+  signedVerified: boolean;
+  bundleVerified: boolean;
+} | { ok: false; status: number; error: string } {
+  const stat = fs.statSync(filePath);
+  if (stat.size < 64 || stat.size > MAX_AAB_BYTES) {
+    return {
+      ok: false,
+      status: stat.size > MAX_AAB_BYTES ? 413 : 400,
+      error: stat.size > MAX_AAB_BYTES ? 'AAB file exceeds the 250 MB vault limit.' : 'Invalid AAB file size.',
+    };
+  }
+  const fd = fs.openSync(filePath, 'r');
+  let firstBuf: Buffer;
+  let tailBuf: Buffer;
+  try {
+    firstBuf = Buffer.alloc(4);
+    fs.readSync(fd, firstBuf, 0, 4, 0);
+    const tailLen = Math.min(stat.size, AAB_TAIL_WINDOW_MAX);
+    tailBuf = Buffer.alloc(tailLen);
+    fs.readSync(fd, tailBuf, 0, tailLen, stat.size - tailLen);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (!isZipHeader(firstBuf)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Invalid AAB file. The file must be a valid ZIP-based Android App Bundle archive.',
+    };
+  }
+  const inspection = inspectAabTail(new Uint8Array(tailBuf));
+  if (!inspection.validZipEocd) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Invalid Android App Bundle archive. Missing valid ZIP End of Central Directory record.',
+    };
+  }
+  if (!inspection.hasBundleConfig || !inspection.hasBaseManifest) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        'AAB structure verification failed. A valid Android App Bundle must contain BundleConfig.pb and base/manifest/AndroidManifest.xml.',
+    };
+  }
+  if (!inspection.hasV1Signature) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        'Unsigned AAB rejected. Please upload a keystore-signed Android App Bundle containing META-INF signature entries (.SF/.RSA/.DSA/.EC).',
+    };
+  }
+  const hash = crypto.createHash('sha256');
+  const fdHash = fs.openSync(filePath, 'r');
+  try {
+    const chunk = Buffer.alloc(64 * 1024);
+    let offset = 0;
+    while (offset < stat.size) {
+      const read = fs.readSync(fdHash, chunk, 0, chunk.length, offset);
+      if (read <= 0) break;
+      hash.update(chunk.subarray(0, read));
+      offset += read;
+    }
+  } finally {
+    fs.closeSync(fdHash);
+  }
+  return {
+    ok: true,
+    byteSize: stat.size,
+    sha256: hash.digest('hex'),
+    signedVerified: inspection.hasV1Signature,
+    bundleVerified: inspection.hasBundleConfig && inspection.hasBaseManifest,
+  };
+}
+
+function cleanupLocalSessionDir(sessionId: string): void {
+  if (!/^aabup-[a-f0-9-]{36}$/i.test(sessionId)) return;
+  const dir = path.resolve(AAB_TMP_DIR, sessionId);
+  if (dir.startsWith(AAB_TMP_DIR + path.sep) && fs.existsSync(dir)) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup failure
+    }
   }
 }
 
@@ -387,6 +529,218 @@ async function startServer(): Promise<void> {
           apk: storedRecord,
           app: updatedApp,
         });
+      });
+    });
+  });
+
+  // Streaming binary AAB Backup Vault upload route MUST be mounted BEFORE express.json()
+  app.post('/api/admin/aab-vault', requireAdmin, (req, res) => {
+    const rawOriginal = decodeHeaderText(headerValue(req, 'x-aab-filename'), 160);
+    if (!rawOriginal || !/\.aab$/i.test(rawOriginal)) {
+      res.status(400).json({ error: 'Only signed Android App Bundle (.aab) files are accepted.' });
+      return;
+    }
+
+    const appName = decodeHeaderText(headerValue(req, 'x-aab-app-name'), 100);
+    const packageId = decodeHeaderText(headerValue(req, 'x-aab-package-id'), 150);
+    const versionName = decodeHeaderText(headerValue(req, 'x-aab-version-name'), 40);
+    const versionCode = parseVersionCode(headerValue(req, 'x-aab-version-code'));
+    const appIdRaw = decodeHeaderText(headerValue(req, 'x-aab-app-id'), 80);
+    const notes = decodeHeaderText(headerValue(req, 'x-aab-notes'), 2000);
+    const adminEmail = typeof res.locals.adminEmail === 'string' ? res.locals.adminEmail : 'admin';
+
+    if (!appName) {
+      res.status(400).json({ error: 'Application name is required.' });
+      return;
+    }
+    if (!isValidAndroidPackageId(packageId)) {
+      res.status(400).json({ error: 'Provide a valid Android applicationId (e.g. com.vashivdigital.familyledger).' });
+      return;
+    }
+    if (!isValidVersionName(versionName)) {
+      res.status(400).json({ error: 'Provide a valid version name (e.g. 1.0 or 1.0.2).' });
+      return;
+    }
+    if (versionCode === null) {
+      res.status(400).json({ error: 'Version code must be a positive integer.' });
+      return;
+    }
+
+    const safeFilename = `${crypto.randomUUID()}.aab`;
+    const r2ObjectKey = `aab-vault/${safeFilename}`;
+    const safeOriginal = sanitizeOriginalAabFilename(rawOriginal);
+    const tempPath = path.resolve(AAB_VAULT_DIR, `${safeFilename}.part`);
+    const finalPath = path.resolve(AAB_VAULT_DIR, safeFilename);
+    if (!tempPath.startsWith(AAB_VAULT_DIR + path.sep) || !finalPath.startsWith(AAB_VAULT_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload destination.' });
+      return;
+    }
+
+    const hash = crypto.createHash('sha256');
+    const out = fs.createWriteStream(tempPath);
+    let totalBytes = 0;
+    let firstBytes: Buffer = Buffer.alloc(0);
+    let tailBuf: Buffer = Buffer.alloc(0);
+    let aborted = false;
+
+    const abortWithError = (status: number, message: string) => {
+      if (aborted) return;
+      aborted = true;
+      out.destroy();
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_SINGLE_AAB_BYTES) {
+        abortWithError(
+          413,
+          `Single-request upload exceeds ${Math.round(MAX_SINGLE_AAB_BYTES / (1024 * 1024))} MB. Use chunked multipart upload for larger AAB files.`
+        );
+        req.destroy();
+        return;
+      }
+      if (firstBytes.length < 4) {
+        firstBytes = Buffer.concat([firstBytes, chunk]).subarray(0, 4);
+      }
+      tailBuf = appendTailBuffer(tailBuf, chunk, AAB_TAIL_WINDOW_MAX);
+      hash.update(chunk);
+      out.write(chunk);
+    });
+
+    req.on('error', () => {
+      abortWithError(500, 'AAB upload stream was interrupted.');
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      out.end(() => {
+        if (totalBytes < 64 || !isZipHeader(firstBytes)) {
+          abortWithError(400, 'Invalid AAB file. The file must be a valid ZIP-based Android App Bundle archive.');
+          return;
+        }
+        const inspection = inspectAabTail(new Uint8Array(tailBuf));
+        const check = validateAabInspection(inspection);
+        if (!check.ok) {
+          abortWithError(400, check.error);
+          return;
+        }
+
+        try {
+          fs.renameSync(tempPath, finalPath);
+        } catch {
+          abortWithError(500, 'Failed to finalize AAB vault storage.');
+          return;
+        }
+
+        const store = readStore();
+        const linkedApp = appIdRaw ? store.apps.find((a) => a.id === appIdRaw) : undefined;
+        const backup: AabBackupRecord = {
+          id: `aab-${crypto.randomUUID()}`,
+          appId: linkedApp?.id || null,
+          appName,
+          packageId,
+          versionName,
+          versionCode,
+          originalFilename: safeOriginal,
+          r2ObjectKey,
+          byteSize: totalBytes,
+          formattedSize: formatBytes(totalBytes),
+          sha256: hash.digest('hex'),
+          signedVerified: inspection.hasV1Signature,
+          bundleVerified: inspection.hasBundleConfig && inspection.hasBaseManifest,
+          notes,
+          uploadedBy: adminEmail,
+          uploadedAt: new Date().toISOString(),
+        };
+        store.storedAabs.unshift(backup);
+        writeStore(store);
+        res.status(201).json({ backup });
+      });
+    });
+  });
+
+  // Streaming chunk PUT for local multipart AAB upload MUST be mounted BEFORE express.json()
+  app.put('/api/admin/aab-vault/multipart/:uploadId/part/:partNumber', requireAdmin, (req, res) => {
+    const uploadId = (req.params.uploadId || '').trim();
+    const partNumber = Number.parseInt(req.params.partNumber || '', 10);
+    const adminEmail = typeof res.locals.adminEmail === 'string' ? res.locals.adminEmail : 'admin';
+
+    if (!/^aabup-[a-f0-9-]{36}$/i.test(uploadId) || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 1000) {
+      res.status(400).json({ error: 'Invalid upload session or part number.' });
+      return;
+    }
+    const session = localAabSessions.get(uploadId);
+    if (!session || Date.now() > session.expiresAt) {
+      res.status(404).json({ error: 'Upload session not found or expired.' });
+      return;
+    }
+    if (session.uploadedBy !== adminEmail) {
+      res.status(403).json({ error: 'Upload session belongs to a different administrator.' });
+      return;
+    }
+
+    const sessionDir = path.resolve(AAB_TMP_DIR, uploadId);
+    if (!sessionDir.startsWith(AAB_TMP_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload path.' });
+      return;
+    }
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const partPath = path.resolve(sessionDir, `${partNumber}.part`);
+    if (!partPath.startsWith(sessionDir + path.sep)) {
+      res.status(400).json({ error: 'Invalid part path.' });
+      return;
+    }
+
+    let partBytes = 0;
+    let aborted = false;
+    const out = fs.createWriteStream(partPath);
+    const abort = (status: number, error: string) => {
+      if (aborted) return;
+      aborted = true;
+      out.destroy();
+      if (fs.existsSync(partPath)) {
+        try {
+          fs.unlinkSync(partPath);
+        } catch {
+          // ignore
+        }
+      }
+      if (!res.headersSent) res.status(status).json({ error });
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
+      partBytes += chunk.length;
+      if (partBytes > MAX_AAB_PART_BYTES) {
+        abort(413, 'Chunk exceeds maximum part size.');
+        req.destroy();
+        return;
+      }
+      out.write(chunk);
+    });
+    req.on('error', () => abort(500, 'Part upload interrupted.'));
+    req.on('end', () => {
+      if (aborted) return;
+      out.end(() => {
+        let existingBytes = 0;
+        for (const [pNum, info] of session.parts.entries()) {
+          if (pNum !== partNumber) existingBytes += info.byteSize;
+        }
+        if (partBytes === 0 || existingBytes + partBytes > MAX_AAB_BYTES) {
+          abort(partBytes === 0 ? 400 : 413, 'Combined upload exceeds maximum vault file size.');
+          return;
+        }
+        session.parts.set(partNumber, { byteSize: partBytes, path: partPath });
+        res.json({ ok: true, partNumber, byteSize: partBytes });
       });
     });
   });
@@ -761,11 +1115,245 @@ async function startServer(): Promise<void> {
       playStoreApps: apps.filter((a) => Boolean(a.playStoreUrl)).length,
       totalDownloads: apps.reduce((sum, a) => sum + (a.downloadCount || 0), 0),
       storedApksCount: store.storedApks.length,
+      aabBackupsCount: store.storedAabs.length,
       newEnquiries: store.enquiries.filter((e) => e.status === 'New').length,
       totalEnquiries: store.enquiries.length,
-      storageMode: 'local-disk (data/store.json · data/uploads · data/apks)',
+      storageMode: 'local-disk (data/store.json · data/uploads · data/apks · data/aab-vault)',
       envOverride: getEnvAdminPassword().length > 0,
     });
+  });
+
+  // Private AAB Backup Vault (Super Admin only — NEVER exposed publicly)
+  app.get('/api/admin/aab-vault', requireAdmin, (_req, res) => {
+    const backups = readStore().storedAabs;
+    const totalBytes = backups.reduce((sum, b) => sum + b.byteSize, 0);
+    res.json({
+      backups,
+      summary: {
+        totalBackups: backups.length,
+        totalBytes,
+        formattedTotalSize: formatBytes(totalBytes),
+        maxSingleUploadBytes: MAX_SINGLE_AAB_BYTES,
+        maxMultipartUploadBytes: MAX_AAB_BYTES,
+        partSizeBytes: AAB_PART_SIZE_BYTES,
+        storageBackend: 'local-disk-private (data/aab-vault/)',
+      },
+    });
+  });
+
+  app.post('/api/admin/aab-vault/multipart/start', requireAdmin, (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const rawOriginal = cleanString(body.originalFilename, 160);
+    if (!rawOriginal || !/\.aab$/i.test(rawOriginal)) {
+      res.status(400).json({ error: 'Only signed Android App Bundle (.aab) files are accepted.' });
+      return;
+    }
+    const appName = cleanString(body.appName, 100);
+    const packageId = cleanString(body.packageId, 150);
+    const versionName = cleanString(body.versionName, 40);
+    const versionCode = parseVersionCode(body.versionCode);
+    const appIdRaw = cleanString(body.appId, 80);
+    const notes = cleanString(body.notes, 2000);
+    const totalBytes =
+      typeof body.totalBytes === 'number' && Number.isFinite(body.totalBytes)
+        ? Math.floor(body.totalBytes)
+        : 0;
+    const adminEmail = typeof res.locals.adminEmail === 'string' ? res.locals.adminEmail : 'admin';
+
+    if (!appName || !isValidAndroidPackageId(packageId) || !isValidVersionName(versionName) || versionCode === null) {
+      res.status(400).json({
+        error: 'Valid app name, package ID, version name, and positive integer version code are required.',
+      });
+      return;
+    }
+    if (totalBytes < 64 || totalBytes > MAX_AAB_BYTES) {
+      res.status(400).json({
+        error: `File size must be between 64 bytes and ${Math.round(MAX_AAB_BYTES / (1024 * 1024))} MB.`,
+      });
+      return;
+    }
+
+    // Purge expired local sessions
+    const now = Date.now();
+    for (const [sid, s] of localAabSessions.entries()) {
+      if (now > s.expiresAt) {
+        cleanupLocalSessionDir(sid);
+        localAabSessions.delete(sid);
+      }
+    }
+
+    const store = readStore();
+    const linkedApp = appIdRaw ? store.apps.find((a) => a.id === appIdRaw) : undefined;
+    const filename = `${crypto.randomUUID()}.aab`;
+    const sessionId = `aabup-${crypto.randomUUID()}`;
+    localAabSessions.set(sessionId, {
+      id: sessionId,
+      filename,
+      r2ObjectKey: `aab-vault/${filename}`,
+      originalFilename: sanitizeOriginalAabFilename(rawOriginal),
+      appId: linkedApp?.id || null,
+      appName,
+      packageId,
+      versionName,
+      versionCode,
+      notes,
+      totalBytes,
+      parts: new Map(),
+      uploadedBy: adminEmail,
+      createdAt: new Date().toISOString(),
+      expiresAt: now + 1000 * 60 * 60 * 2,
+    });
+    res.status(201).json({ uploadId: sessionId, partSizeBytes: AAB_PART_SIZE_BYTES });
+  });
+
+  app.post('/api/admin/aab-vault/multipart/:uploadId/complete', requireAdmin, (req, res) => {
+    const uploadId = (req.params.uploadId || '').trim();
+    const adminEmail = typeof res.locals.adminEmail === 'string' ? res.locals.adminEmail : 'admin';
+    const session = localAabSessions.get(uploadId);
+    if (!session || Date.now() > session.expiresAt) {
+      res.status(404).json({ error: 'Upload session not found or expired.' });
+      return;
+    }
+    if (session.uploadedBy !== adminEmail) {
+      res.status(403).json({ error: 'Upload session belongs to a different administrator.' });
+      return;
+    }
+    if (session.parts.size === 0) {
+      res.status(400).json({ error: 'No uploaded parts found for this session.' });
+      return;
+    }
+
+    const finalPath = path.resolve(AAB_VAULT_DIR, session.filename);
+    const tempPath = path.resolve(AAB_VAULT_DIR, `${session.filename}.part`);
+    if (!finalPath.startsWith(AAB_VAULT_DIR + path.sep) || !tempPath.startsWith(AAB_VAULT_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload destination.' });
+      return;
+    }
+
+    try {
+      const sortedParts = Array.from(session.parts.entries()).sort((a, b) => a[0] - b[0]);
+      const outFd = fs.openSync(tempPath, 'w');
+      try {
+        for (const [, part] of sortedParts) {
+          const data = fs.readFileSync(part.path);
+          fs.writeSync(outFd, data);
+        }
+      } finally {
+        fs.closeSync(outFd);
+      }
+
+      const verified = verifyLocalAabFile(tempPath);
+      if (!verified.ok) {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+        cleanupLocalSessionDir(uploadId);
+        localAabSessions.delete(uploadId);
+        res.status(verified.status).json({ error: verified.error });
+        return;
+      }
+
+      fs.renameSync(tempPath, finalPath);
+      cleanupLocalSessionDir(uploadId);
+      localAabSessions.delete(uploadId);
+
+      const store = readStore();
+      const backup: AabBackupRecord = {
+        id: `aab-${crypto.randomUUID()}`,
+        appId: session.appId,
+        appName: session.appName,
+        packageId: session.packageId,
+        versionName: session.versionName,
+        versionCode: session.versionCode,
+        originalFilename: session.originalFilename,
+        r2ObjectKey: session.r2ObjectKey,
+        byteSize: verified.byteSize,
+        formattedSize: formatBytes(verified.byteSize),
+        sha256: verified.sha256,
+        signedVerified: verified.signedVerified,
+        bundleVerified: verified.bundleVerified,
+        notes: session.notes,
+        uploadedBy: session.uploadedBy,
+        uploadedAt: new Date().toISOString(),
+      };
+      store.storedAabs.unshift(backup);
+      writeStore(store);
+      res.status(201).json({ backup });
+    } catch {
+      if (fs.existsSync(tempPath)) {
+        try {
+          fs.unlinkSync(tempPath);
+        } catch {
+          // ignore
+        }
+      }
+      cleanupLocalSessionDir(uploadId);
+      localAabSessions.delete(uploadId);
+      res.status(500).json({ error: 'Failed to assemble and verify AAB backup.' });
+    }
+  });
+
+  app.delete('/api/admin/aab-vault/multipart/:uploadId', requireAdmin, (req, res) => {
+    const uploadId = (req.params.uploadId || '').trim();
+    const adminEmail = typeof res.locals.adminEmail === 'string' ? res.locals.adminEmail : 'admin';
+    const session = localAabSessions.get(uploadId);
+    if (!session) {
+      res.json({ ok: true });
+      return;
+    }
+    if (session.uploadedBy !== adminEmail) {
+      res.status(403).json({ error: 'Upload session belongs to a different administrator.' });
+      return;
+    }
+    cleanupLocalSessionDir(uploadId);
+    localAabSessions.delete(uploadId);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/aab-vault/:id/download', requireAdmin, (req, res) => {
+    const store = readStore();
+    const backup = store.storedAabs.find((b) => b.id === req.params.id);
+    if (!backup || !isValidAabObjectKey(backup.r2ObjectKey)) {
+      res.status(404).json({ error: 'AAB backup record not found.' });
+      return;
+    }
+    const localName = backup.r2ObjectKey.slice('aab-vault/'.length);
+    if (!isValidAabLocalFilename(localName) || !isValidUuid(localName.slice(0, -4))) {
+      res.status(404).json({ error: 'AAB backup file reference is invalid.' });
+      return;
+    }
+    const resolved = path.resolve(AAB_VAULT_DIR, localName);
+    if (!resolved.startsWith(AAB_VAULT_DIR + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'AAB binary was not found on local vault storage.' });
+      return;
+    }
+    const safeName = buildSafeAabDownloadFilename(backup.packageId, backup.versionName, backup.versionCode);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Aab-Sha256', backup.sha256);
+    res.sendFile(resolved);
+  });
+
+  app.delete('/api/admin/aab-vault/:id', requireAdmin, (req, res) => {
+    const store = readStore();
+    const idx = store.storedAabs.findIndex((b) => b.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'AAB backup record not found.' });
+      return;
+    }
+    const target = store.storedAabs[idx];
+    if (isValidAabObjectKey(target.r2ObjectKey)) {
+      const localName = target.r2ObjectKey.slice('aab-vault/'.length);
+      if (isValidAabLocalFilename(localName)) {
+        const resolved = path.resolve(AAB_VAULT_DIR, localName);
+        if (resolved.startsWith(AAB_VAULT_DIR + path.sep) && fs.existsSync(resolved)) {
+          fs.unlinkSync(resolved);
+        }
+      }
+    }
+    store.storedAabs.splice(idx, 1);
+    writeStore(store);
+    res.json({ ok: true });
   });
 
   // Protected admin APK storage listing & deletion
@@ -1244,6 +1832,7 @@ async function startServer(): Promise<void> {
       settings: store.settings,
       apps: store.apps,
       storedApks: store.storedApks,
+      aabBackups: store.storedAabs,
       enquiriesCount: store.enquiries.length,
     });
   });

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AppWindow,
+  Archive,
   Check,
   Copy,
   Download,
@@ -26,6 +27,7 @@ import { useSEO } from '../hooks/useSEO.ts';
 import { AppIcon } from '../components/AppIcon.tsx';
 import { AdminAuthScreen } from '../components/admin/AdminAuthScreen.tsx';
 import { AdminAppForm } from '../components/admin/AdminAppForm.tsx';
+import { AabVaultSection } from '../components/admin/AabVaultSection.tsx';
 import type {
   AdminAuthState,
   AppRecord,
@@ -41,6 +43,7 @@ type AdminSection =
   | 'manage-apps'
   | 'add-app'
   | 'upload-apk'
+  | 'aab-vault'
   | 'screenshots'
   | 'icons'
   | 'versions'
@@ -55,6 +58,7 @@ const MENU_ITEMS: Array<{ id: AdminSection; label: string; icon: React.Component
   { id: 'manage-apps', label: 'Manage Applications', icon: AppWindow },
   { id: 'add-app', label: 'Add New App', icon: Plus },
   { id: 'upload-apk', label: 'Upload APK', icon: Upload },
+  { id: 'aab-vault', label: 'AAB Backup Vault', icon: Archive },
   { id: 'screenshots', label: 'App Screenshots', icon: ImageIcon },
   { id: 'icons', label: 'App Icons', icon: Sparkles },
   { id: 'versions', label: 'Version Management', icon: Tag },
@@ -83,6 +87,7 @@ interface OverviewData {
   playStoreApps: number;
   totalDownloads: number;
   storedApksCount: number;
+  aabBackupsCount?: number;
   newEnquiries: number;
   totalEnquiries: number;
   storageMode: string;
@@ -538,6 +543,7 @@ export const AdminPage: React.FC = () => {
                   { label: 'Google Play Linked', value: overview?.playStoreApps ?? 0 },
                   { label: 'Hidden / Drafts', value: overview?.draftApps ?? 0 },
                   { label: 'Stored APK Files', value: overview?.storedApksCount ?? storedApks.length },
+                  { label: 'AAB Vault Backups', value: overview?.aabBackupsCount ?? 0 },
                   { label: 'New Enquiries', value: overview?.newEnquiries ?? 0 },
                 ].map((stat) => (
                   <div key={stat.label} className="rounded-xl border border-white/[0.08] bg-[#0D1B2A] p-4">
@@ -565,6 +571,13 @@ export const AdminPage: React.FC = () => {
                     className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
                   >
                     Upload Signed APK
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSection('aab-vault')}
+                    className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-4 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+                  >
+                    AAB Backup Vault
                   </button>
                   <button
                     type="button"
@@ -777,6 +790,18 @@ export const AdminPage: React.FC = () => {
                 {uploadingApk ? 'Validating & Uploading APK...' : 'Upload & Publish APK'}
               </button>
             </form>
+          )}
+
+          {/* 4b. AAB BACKUP VAULT (Super Admin only, private storage) */}
+          {section === 'aab-vault' && (
+            <AabVaultSection
+              token={adminToken}
+              apps={adminApps}
+              onNotice={showNotice}
+              onChanged={async () => {
+                await loadAll(adminToken);
+              }}
+            />
           )}
 
           {/* 5. APP SCREENSHOTS */}

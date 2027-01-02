@@ -1,4 +1,5 @@
 import type {
+  AabBackupRecord,
   AppRecord,
   EnquiryRecord,
   EnquiryStatus,
@@ -7,16 +8,22 @@ import type {
   StoredApkRecord,
   WebsiteSettings,
 } from '../src/types.ts';
+import { streamAndVerifyAabToR2, verifyCompletedAabInR2 } from './aab.ts';
 import { streamAndVerifyApkToR2 } from './apk.ts';
 import {
   activateRelease,
   addRelease,
   checkRateLimit,
+  createAabUploadSession,
   createApp,
+  deleteAabBackup,
+  deleteAabUploadSession,
   deleteApp,
   deleteRelease,
   deleteStoredApk,
   ensureSchema,
+  getAabBackupById,
+  getAabUploadSession,
   getAllApps,
   getAppById,
   getAppBySlug,
@@ -24,19 +31,23 @@ import {
   getOrCreateSessionSecret,
   getSettings,
   incrementDownloadCount,
+  insertAabBackup,
   insertEnquiry,
   insertStoredApk,
   isTokenRevoked,
+  listAabBackups,
   listEnquiries,
   listStoredApks,
   revokeToken,
   saveSettings,
   setMeta,
+  updateAabUploadSessionParts,
   updateApp,
   updateEnquiryStatus,
 } from './db.ts';
 import {
   base64ToBytes,
+  buildSafeAabDownloadFilename,
   cleanString,
   cleanStringArray,
   decodeHeaderText,
@@ -46,18 +57,28 @@ import {
   hashPasswordPbkdf2,
   isSafeMediaOrLinkUrl,
   issueAdminToken,
+  isValidAabObjectKey,
+  isValidAndroidPackageId,
   isValidSha256,
   isValidSlug,
   isValidStoredApkFilename,
   isValidUploadImageFilename,
+  isValidVersionName,
+  parseVersionCode,
+  sanitizeOriginalAabFilename,
   sanitizeXml,
   timingSafeStringMatch,
   verifyAdminToken,
   verifyPasswordPbkdf2,
 } from './security.ts';
 import {
+  AAB_VAULT_PREFIX,
   type Env,
+  MAX_AAB_BYTES,
+  MAX_AAB_PART_BYTES,
   MAX_IMAGE_BYTES,
+  MAX_SINGLE_AAB_BYTES,
+  R2_PART_SIZE_BYTES,
   VALID_ACCENTS,
   VALID_ENQUIRY_STATUSES,
   VALID_PREVIEWS,
@@ -602,9 +623,10 @@ export default {
 
         // Dashboard summary
         if (pathname === '/api/admin/overview' && method === 'GET') {
-          const [apps, apks, enquiries] = await Promise.all([
+          const [apps, apks, aabBackups, enquiries] = await Promise.all([
             getAllApps(env.DB, false),
             listStoredApks(env.DB),
+            listAabBackups(env.DB),
             listEnquiries(env.DB),
           ]);
           return jsonResponse({
@@ -615,11 +637,322 @@ export default {
             playStoreApps: apps.filter((a) => Boolean(a.playStoreUrl)).length,
             totalDownloads: apps.reduce((sum, a) => sum + (a.downloadCount || 0), 0),
             storedApksCount: apks.length,
+            aabBackupsCount: aabBackups.length,
             newEnquiries: enquiries.filter((e) => e.status === 'New').length,
             totalEnquiries: enquiries.length,
             storageMode: 'cloudflare-workers (D1 · R2_APKS · R2_ASSETS)',
             envOverride: getEnvAdminPassword(env).length > 0,
           });
+        }
+
+        // Private AAB Backup Vault (Super Admin only — NEVER exposed publicly)
+        if (pathname === '/api/admin/aab-vault' && method === 'GET') {
+          const backups = await listAabBackups(env.DB);
+          const totalBytes = backups.reduce((sum, b) => sum + b.byteSize, 0);
+          return jsonResponse({
+            backups,
+            summary: {
+              totalBackups: backups.length,
+              totalBytes,
+              formattedTotalSize: formatBytes(totalBytes),
+              maxSingleUploadBytes: MAX_SINGLE_AAB_BYTES,
+              maxMultipartUploadBytes: MAX_AAB_BYTES,
+              partSizeBytes: R2_PART_SIZE_BYTES,
+              storageBackend: 'cloudflare-r2-private (R2_APKS · aab-vault/)',
+            },
+          });
+        }
+
+        // Direct streaming binary AAB upload -> R2_APKS (aab-vault/<uuid>.aab)
+        if (pathname === '/api/admin/aab-vault' && method === 'POST') {
+          const rawOriginal = decodeHeaderText(request.headers.get('x-aab-filename') || '', 160);
+          if (!rawOriginal || !/\.aab$/i.test(rawOriginal)) {
+            return jsonResponse({ error: 'Only signed Android App Bundle (.aab) files are accepted.' }, 400);
+          }
+
+          const appName = decodeHeaderText(request.headers.get('x-aab-app-name'), 100);
+          const packageId = decodeHeaderText(request.headers.get('x-aab-package-id'), 150);
+          const versionName = decodeHeaderText(request.headers.get('x-aab-version-name'), 40);
+          const versionCode = parseVersionCode(request.headers.get('x-aab-version-code'));
+          const appIdRaw = decodeHeaderText(request.headers.get('x-aab-app-id'), 80);
+          const notes = decodeHeaderText(request.headers.get('x-aab-notes'), 2000);
+
+          if (!appName) {
+            return jsonResponse({ error: 'Application name is required.' }, 400);
+          }
+          if (!isValidAndroidPackageId(packageId)) {
+            return jsonResponse(
+              { error: 'Provide a valid Android applicationId (e.g. com.vashivdigital.familyledger).' },
+              400
+            );
+          }
+          if (!isValidVersionName(versionName)) {
+            return jsonResponse({ error: 'Provide a valid version name (e.g. 1.0 or 1.0.2).' }, 400);
+          }
+          if (versionCode === null) {
+            return jsonResponse({ error: 'Version code must be a positive integer.' }, 400);
+          }
+
+          const linkedApp = appIdRaw ? await getAppById(env.DB, appIdRaw) : null;
+          const safeOriginal = sanitizeOriginalAabFilename(rawOriginal);
+          const r2ObjectKey = `${AAB_VAULT_PREFIX}${crypto.randomUUID()}.aab`;
+
+          const result = await streamAndVerifyAabToR2(env.R2_APKS, r2ObjectKey, request.body, safeOriginal, {
+            packageId,
+            versionName,
+            versionCode,
+            uploadedBy: auth.email,
+          });
+          if (!result.ok) {
+            return jsonResponse({ error: result.error }, result.status);
+          }
+
+          const backup: AabBackupRecord = {
+            id: `aab-${crypto.randomUUID()}`,
+            appId: linkedApp?.id || null,
+            appName,
+            packageId,
+            versionName,
+            versionCode,
+            originalFilename: safeOriginal,
+            r2ObjectKey,
+            byteSize: result.byteSize,
+            formattedSize: formatBytes(result.byteSize),
+            sha256: result.sha256,
+            signedVerified: result.signedVerified,
+            bundleVerified: result.bundleVerified,
+            notes,
+            uploadedBy: auth.email,
+            uploadedAt: new Date().toISOString(),
+          };
+          await insertAabBackup(env.DB, backup);
+          return jsonResponse({ backup }, 201);
+        }
+
+        // Start chunked multipart upload for large .aab files (up to 250 MB)
+        if (pathname === '/api/admin/aab-vault/multipart/start' && method === 'POST') {
+          const body = await readJsonBody(request);
+          if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+          const rawOriginal = cleanString(body.originalFilename, 160);
+          if (!rawOriginal || !/\.aab$/i.test(rawOriginal)) {
+            return jsonResponse({ error: 'Only signed Android App Bundle (.aab) files are accepted.' }, 400);
+          }
+          const appName = cleanString(body.appName, 100);
+          const packageId = cleanString(body.packageId, 150);
+          const versionName = cleanString(body.versionName, 40);
+          const versionCode = parseVersionCode(body.versionCode);
+          const appIdRaw = cleanString(body.appId, 80);
+          const notes = cleanString(body.notes, 2000);
+          const totalBytes =
+            typeof body.totalBytes === 'number' && Number.isFinite(body.totalBytes)
+              ? Math.floor(body.totalBytes)
+              : 0;
+
+          if (!appName || !isValidAndroidPackageId(packageId) || !isValidVersionName(versionName) || versionCode === null) {
+            return jsonResponse(
+              { error: 'Valid app name, package ID, version name, and positive integer version code are required.' },
+              400
+            );
+          }
+          if (totalBytes < 64 || totalBytes > MAX_AAB_BYTES) {
+            return jsonResponse(
+              { error: `File size must be between 64 bytes and ${Math.round(MAX_AAB_BYTES / (1024 * 1024))} MB.` },
+              400
+            );
+          }
+
+          const linkedApp = appIdRaw ? await getAppById(env.DB, appIdRaw) : null;
+          const safeOriginal = sanitizeOriginalAabFilename(rawOriginal);
+          const r2ObjectKey = `${AAB_VAULT_PREFIX}${crypto.randomUUID()}.aab`;
+          const sessionId = `aabup-${crypto.randomUUID()}`;
+
+          const multipart = await env.R2_APKS.createMultipartUpload(r2ObjectKey, {
+            httpMetadata: { contentType: 'application/octet-stream' },
+            customMetadata: {
+              kind: 'aab-backup',
+              originalName: safeOriginal,
+              packageId,
+              versionName,
+              versionCode: String(versionCode),
+              uploadedBy: auth.email,
+            },
+          });
+
+          await createAabUploadSession(env.DB, {
+            id: sessionId,
+            r2UploadId: multipart.uploadId,
+            r2ObjectKey,
+            originalFilename: safeOriginal,
+            appId: linkedApp?.id || null,
+            appName,
+            packageId,
+            versionName,
+            versionCode,
+            notes,
+            totalBytes,
+            parts: [],
+            uploadedBy: auth.email,
+            createdAt: new Date().toISOString(),
+            expiresAt: Date.now() + 1000 * 60 * 60 * 2, // 2 hours
+          });
+
+          return jsonResponse({ uploadId: sessionId, partSizeBytes: R2_PART_SIZE_BYTES }, 201);
+        }
+
+        // Upload single chunk of a multipart AAB upload
+        const aabPartMatch = /^\/api\/admin\/aab-vault\/multipart\/([^/]+)\/part\/(\d+)$/.exec(pathname);
+        if (aabPartMatch && method === 'PUT') {
+          const uploadId = decodeURIComponent(aabPartMatch[1]);
+          const partNumber = Number.parseInt(aabPartMatch[2], 10);
+          if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 1000) {
+            return jsonResponse({ error: 'Invalid part number.' }, 400);
+          }
+
+          const session = await getAabUploadSession(env.DB, uploadId);
+          if (!session || Date.now() > session.expiresAt) {
+            return jsonResponse({ error: 'Upload session not found or expired.' }, 404);
+          }
+          if (session.uploadedBy !== auth.email) {
+            return jsonResponse({ error: 'Upload session belongs to a different administrator.' }, 403);
+          }
+
+          const partBytes = new Uint8Array(await request.arrayBuffer());
+          if (partBytes.length === 0 || partBytes.length > MAX_AAB_PART_BYTES) {
+            return jsonResponse(
+              { error: `Part size must be between 1 byte and ${Math.round(MAX_AAB_PART_BYTES / (1024 * 1024))} MB.` },
+              400
+            );
+          }
+
+          const uploadedSoFar = session.parts
+            .filter((p) => p.partNumber !== partNumber)
+            .reduce((sum, p) => sum + p.byteSize, 0);
+          if (uploadedSoFar + partBytes.length > MAX_AAB_BYTES) {
+            return jsonResponse({ error: 'Combined upload exceeds maximum vault file size.' }, 413);
+          }
+
+          const multipart = env.R2_APKS.resumeMultipartUpload(session.r2ObjectKey, session.r2UploadId);
+          const part = await multipart.uploadPart(partNumber, partBytes);
+          const nextParts = [
+            ...session.parts.filter((p) => p.partNumber !== partNumber),
+            { partNumber, etag: part.etag, byteSize: partBytes.length },
+          ].sort((a, b) => a.partNumber - b.partNumber);
+          await updateAabUploadSessionParts(env.DB, session.id, nextParts);
+          return jsonResponse({ ok: true, partNumber, byteSize: partBytes.length });
+        }
+
+        // Complete multipart AAB upload + run full server-side verification
+        const aabCompleteMatch = /^\/api\/admin\/aab-vault\/multipart\/([^/]+)\/complete$/.exec(pathname);
+        if (aabCompleteMatch && method === 'POST') {
+          const uploadId = decodeURIComponent(aabCompleteMatch[1]);
+          const session = await getAabUploadSession(env.DB, uploadId);
+          if (!session || Date.now() > session.expiresAt) {
+            return jsonResponse({ error: 'Upload session not found or expired.' }, 404);
+          }
+          if (session.uploadedBy !== auth.email) {
+            return jsonResponse({ error: 'Upload session belongs to a different administrator.' }, 403);
+          }
+          if (session.parts.length === 0) {
+            return jsonResponse({ error: 'No uploaded parts found for this session.' }, 400);
+          }
+
+          const multipart = env.R2_APKS.resumeMultipartUpload(session.r2ObjectKey, session.r2UploadId);
+          try {
+            await multipart.complete(
+              session.parts
+                .slice()
+                .sort((a, b) => a.partNumber - b.partNumber)
+                .map((p) => ({ partNumber: p.partNumber, etag: p.etag }))
+            );
+          } catch (err) {
+            await multipart.abort().catch(() => {});
+            await deleteAabUploadSession(env.DB, session.id);
+            return jsonResponse(
+              { error: err instanceof Error ? `Failed to assemble AAB parts: ${err.message}` : 'Failed to assemble AAB parts.' },
+              400
+            );
+          }
+
+          const verified = await verifyCompletedAabInR2(env.R2_APKS, session.r2ObjectKey);
+          await deleteAabUploadSession(env.DB, session.id);
+          if (!verified.ok) {
+            return jsonResponse({ error: verified.error }, verified.status);
+          }
+
+          const backup: AabBackupRecord = {
+            id: `aab-${crypto.randomUUID()}`,
+            appId: session.appId,
+            appName: session.appName,
+            packageId: session.packageId,
+            versionName: session.versionName,
+            versionCode: session.versionCode,
+            originalFilename: session.originalFilename,
+            r2ObjectKey: session.r2ObjectKey,
+            byteSize: verified.byteSize,
+            formattedSize: formatBytes(verified.byteSize),
+            sha256: verified.sha256,
+            signedVerified: verified.signedVerified,
+            bundleVerified: verified.bundleVerified,
+            notes: session.notes,
+            uploadedBy: session.uploadedBy,
+            uploadedAt: new Date().toISOString(),
+          };
+          await insertAabBackup(env.DB, backup);
+          return jsonResponse({ backup }, 201);
+        }
+
+        // Abort multipart AAB upload
+        const aabAbortMatch = /^\/api\/admin\/aab-vault\/multipart\/([^/]+)$/.exec(pathname);
+        if (aabAbortMatch && method === 'DELETE') {
+          const uploadId = decodeURIComponent(aabAbortMatch[1]);
+          const session = await getAabUploadSession(env.DB, uploadId);
+          if (!session) return jsonResponse({ ok: true });
+          if (session.uploadedBy !== auth.email) {
+            return jsonResponse({ error: 'Upload session belongs to a different administrator.' }, 403);
+          }
+          const multipart = env.R2_APKS.resumeMultipartUpload(session.r2ObjectKey, session.r2UploadId);
+          await multipart.abort().catch(() => {});
+          await deleteAabUploadSession(env.DB, session.id);
+          return jsonResponse({ ok: true });
+        }
+
+        // Authenticated private AAB download — streams directly from R2_APKS (no public URL ever exposed)
+        const aabDownloadMatch = /^\/api\/admin\/aab-vault\/([^/]+)\/download$/.exec(pathname);
+        if (aabDownloadMatch && method === 'GET') {
+          const id = decodeURIComponent(aabDownloadMatch[1]);
+          const backup = await getAabBackupById(env.DB, id);
+          if (!backup || !isValidAabObjectKey(backup.r2ObjectKey)) {
+            return jsonResponse({ error: 'AAB backup record not found.' }, 404);
+          }
+          const obj = await env.R2_APKS.get(backup.r2ObjectKey);
+          if (!obj) {
+            return jsonResponse({ error: 'AAB binary was not found in private R2 storage.' }, 404);
+          }
+          const safeName = buildSafeAabDownloadFilename(
+            backup.packageId,
+            backup.versionName,
+            backup.versionCode
+          );
+          const headers = new Headers(SECURITY_HEADERS);
+          headers.set('Content-Type', 'application/octet-stream');
+          headers.set('Content-Disposition', `attachment; filename="${safeName}"`);
+          headers.set('Cache-Control', 'no-store, private');
+          headers.set('X-Aab-Sha256', backup.sha256);
+          if (obj.size > 0) headers.set('Content-Length', String(obj.size));
+          return new Response(obj.body, { status: 200, headers });
+        }
+
+        // Delete private AAB backup record + R2 object
+        const aabDeleteMatch = /^\/api\/admin\/aab-vault\/([^/]+)$/.exec(pathname);
+        if (aabDeleteMatch && method === 'DELETE') {
+          const id = decodeURIComponent(aabDeleteMatch[1]);
+          const res = await deleteAabBackup(env.DB, id);
+          if (!res.deleted) return jsonResponse({ error: 'AAB backup record not found.' }, 404);
+          if (res.r2ObjectKey && isValidAabObjectKey(res.r2ObjectKey)) {
+            await env.R2_APKS.delete(res.r2ObjectKey);
+          }
+          return jsonResponse({ ok: true });
         }
 
         // Stored APK list & delete
@@ -984,19 +1317,21 @@ export default {
 
         // Export JSON backup (excludes secrets & password hash)
         if (pathname === '/api/admin/export' && method === 'GET') {
-          const [settings, apps, storedApks, enquiries] = await Promise.all([
+          const [settings, apps, storedApks, aabBackups, enquiries] = await Promise.all([
             getSettings(env.DB),
             getAllApps(env.DB, false),
             listStoredApks(env.DB),
+            listAabBackups(env.DB),
             listEnquiries(env.DB),
           ]);
           return jsonResponse({
-            schemaVersion: 2,
+            schemaVersion: 3,
             storageBackend: 'cloudflare-d1-r2',
             exportedAt: new Date().toISOString(),
             settings,
             apps,
             storedApks,
+            aabBackups,
             enquiriesCount: enquiries.length,
           });
         }

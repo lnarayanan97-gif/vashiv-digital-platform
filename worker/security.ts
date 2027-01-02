@@ -233,6 +233,17 @@ export function isValidStoredApkFilename(name: string | undefined): boolean {
   return /^[a-f0-9-]+\.apk$/i.test(name.trim());
 }
 
+export {
+  buildSafeAabDownloadFilename,
+  isValidAabLocalFilename,
+  isValidAabObjectKey,
+  isValidAndroidPackageId,
+  isValidUuid,
+  isValidVersionName,
+  parseVersionCode,
+  sanitizeOriginalAabFilename,
+} from '../server/aabValidation.ts';
+
 export function isValidUploadImageFilename(name: string | undefined): boolean {
   if (!name) return false;
   return /^[a-f0-9-]+\.(png|jpg|webp)$/i.test(name.trim());

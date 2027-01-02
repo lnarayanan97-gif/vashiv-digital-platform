@@ -31,6 +31,26 @@ export interface StoredApkRecord {
   uploadedAt: string;
 }
 
+export interface AabBackupRecord {
+  id: string;
+  appId: string | null;
+  appName: string;
+  packageId: string;
+  versionName: string;
+  versionCode: number;
+  originalFilename: string;
+  r2ObjectKey: string; // Private key: aab-vault/<uuid>.aab (never publicly exposed)
+  byteSize: number;
+  formattedSize: string;
+  sha256: string;
+  signedVerified: boolean;
+  bundleVerified: boolean;
+  notes: string;
+  uploadedBy: string;
+  uploadedAt: string;
+}
+
+
 export interface WebsiteSettings {
   siteTitle: string;
   tagline: string;
